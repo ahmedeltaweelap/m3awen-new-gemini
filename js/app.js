@@ -1,6 +1,7 @@
 // js/app.js — المحرك الديناميكي الشامل لمنصة «المُـعَـاوِن» (متطابق 100% مع index.html + سلسلة المستشار شادي حامد التفاعلية)
 import { writeBatch, getDoc, setDoc, onSnapshot } from "https://www.gstatic.com/firebasejs/10.13.1/firebase-firestore.js";
 import { SHARD_REFS, SUPER_ADMIN_PIN_HASH, hashPin, cleanLegalString, JUDICIAL_RANK_BADGES, firestoreDB } from "./firebase-service.js";
+import "./judicial-tools.js";
 
 // ==========================================
 // 1. البيانات المرجعية المدمجة (ضمان الاستقلالية وعدم التوقف أبداً)
@@ -347,7 +348,7 @@ const initialPlatformState = {
     workflowStages: JSON.parse(JSON.stringify(WORKFLOW_STAGES)),
     tacticsSeries: JSON.parse(JSON.stringify(SHADY_HAMED_SERIES)),
     members: [
-        { id: "super_admin", name: "المستشار أحمد الطويل", title: "معاون نيابة إدارية", workplace: "نيابة ملوي", phone: "-", username: "admin", pin: "2441998", pinHash: SUPER_ADMIN_PIN_HASH, role: "super_admin", status: "approved", perms: { add: true, edit: true, delete: true, approve: true, manageUsers: true }, lastSeen: Date.now() }
+        { id: "super_admin", name: "المستشار أحمد الطويل", title: "معاون نيابة إدارية", workplace: "نيابة ملوي", phone: "-", username: "admin", pinHash: SUPER_ADMIN_PIN_HASH, role: "super_admin", status: "approved", perms: { add: true, edit: true, delete: true, approve: true, manageUsers: true }, lastSeen: Date.now() }
     ],
     library: [],
     jurisdictions: NOV_2026_ENCYCLOPEDIA,
@@ -435,8 +436,8 @@ function applyShardData(shardKey, data) {
     syncCategoriesFromExistingItems();
 }
 
-async function persistState(action = null, section = null, details = null) {
-    if (!isCloudLoaded) return;
+async function persistState(action = null, section = null, details = null, targetShards = null) {
+    if (!isCloudLoaded) return false;
     if (action) {
         if (!db.auditLogs) db.auditLogs = [];
         db.auditLogs.unshift({ id: "log_" + Date.now(), time: new Date().toLocaleString('ar-EG'), actor: currentUser ? `${currentUser.name} (${currentUser.title})` : "عضو", action, section: section || "-", details: details || "-" });
@@ -446,19 +447,36 @@ async function persistState(action = null, section = null, details = null) {
     localStorage.setItem("moawen_v12_backup", JSON.stringify(db));
     refreshAllUI();
     try {
+        const shardsToSave = Array.isArray(targetShards) && targetShards.length ? targetShards : Object.keys(SHARD_REFS);
         const batch = writeBatch(firestoreDB);
-        Object.keys(SHARD_REFS).forEach(k => { batch.set(SHARD_REFS[k], buildShardPayload(k)); });
+        shardsToSave.forEach(k => {
+            if (SHARD_REFS[k]) batch.set(SHARD_REFS[k], buildShardPayload(k));
+        });
         await batch.commit();
-    } catch (e) { console.error("Persist error:", e); }
+        return true;
+    } catch (e) {
+        console.error("Persist error:", e);
+        alert("⚠️ تعذر الحفظ في قاعدة البيانات السحابية. يرجى مراجعة الاتصال أو صلاحيات Firestore.");
+        return false;
+    }
 }
 
 async function sendPresenceHeartbeat() {
     if (!currentUser || !isCloudLoaded) return;
-    const now = Date.now();
-    currentUser.lastSeen = now;
-    const idx = db.members.findIndex(m => m.id === currentUser.id);
-    if (idx >= 0) db.members[idx].lastSeen = now;
-    try { await setDoc(SHARD_REFS.members, { members: db.members, vipTokens: db.vipTokens }); } catch (e) {}
+    try {
+        const snap = await getDoc(SHARD_REFS.members);
+        if (!snap.exists()) return;
+        const latestData = snap.data();
+        const latestMembers = Array.isArray(latestData.members) ? latestData.members : db.members;
+        const now = Date.now();
+        currentUser.lastSeen = now;
+        const idx = latestMembers.findIndex(m => m.id === currentUser.id);
+        if (idx >= 0) {
+            latestMembers[idx].lastSeen = now;
+            db.members = latestMembers;
+            await setDoc(SHARD_REFS.members, { members: latestMembers, vipTokens: latestData.vipTokens || db.vipTokens });
+        }
+    } catch (e) { console.warn("Heartbeat skipped:", e); }
 }
 setInterval(sendPresenceHeartbeat, 60000);
 
@@ -506,16 +524,19 @@ async function initCloudSync() {
     }
 }
 
-window.isApprovedMember = function() { return Boolean(currentUser && (currentUser.status === 'approved' || currentUser.role === 'super_admin')); };
+window.isApprovedMember = function() {
+    return Boolean(currentUser && (currentUser.status === 'approved' || currentUser.role === 'super_admin' || currentUser.role === 'admin'));
+};
 window.hasPerm = function(k) {
     if (!isApprovedMember()) return false;
-    if (currentUser.role === 'super_admin') return true;
+    if (currentUser.role === 'super_admin' || currentUser.role === 'admin') return true;
+    if (currentUser.role === 'scientific_supervisor') return ['add', 'edit', 'approve'].includes(k);
     return Boolean(currentUser.role === 'moderator' && currentUser.perms && currentUser.perms[k]);
 };
 function checkSavedSession() {
     const id = sessionStorage.getItem("moawen_v12_uid");
     if (!id) return;
-    const f = db.members.find(m => m.id === id && (m.status === 'approved' || m.role === 'super_admin'));
+    const f = db.members.find(m => m.id === id && (m.status === 'approved' || m.role === 'super_admin' || m.role === 'admin'));
     if (f) currentUser = f;
 }
 
@@ -1225,7 +1246,9 @@ window.saveEditorItem = async function() {
         db.workflowStages[editId] = curStage;
     }
     toggleModal('itemEditorModal');
-    await persistState(editId ? "تعديل" : "إضافة", type, title);
+    const shardMap = { library: 'library', jurisdiction: 'jurisdictions', defense: 'defenses', checklist: 'checklists', form: 'forms', tactic: 'config', stage: 'config' };
+    const tShard = shardMap[type] || 'config';
+    await persistState(editId ? "تعديل" : "إضافة", type, title, tShard === 'config' ? ['config'] : [tShard, 'config']);
 };
 
 window.deleteItem = async function(type, id) {
@@ -1235,7 +1258,9 @@ window.deleteItem = async function(type, id) {
     if (type === 'jurisdiction') db.jurisdictions = db.jurisdictions.filter(j => j.id !== id);
     if (type === 'defense') db.defenses = db.defenses.filter(d => d.id !== id);
     if (type === 'form') db.forms = db.forms.filter(f => f.id !== id);
-    await persistState("حذف عنصر", type, id);
+    const shardMap = { library: 'library', jurisdiction: 'jurisdictions', defense: 'defenses', form: 'forms', tactic: 'config' };
+    const tShard = shardMap[type] || 'config';
+    await persistState("حذف عنصر", type, id, tShard === 'config' ? ['config'] : [tShard, 'config']);
 };
 
 // ==========================================
@@ -1258,8 +1283,8 @@ window.submitMemberLogin = async function() {
     const p = document.getElementById('login_pin')?.value.trim();
     if (!u || !p) return alert("أدخل اسم المستخدم وكلمة المرور.");
     const inputHash = await hashPin(p);
-    let f = db.members.find(m => m.username.toLowerCase() === u && (m.pin === p || m.pinHash === inputHash));
-    if (!f && u === 'admin' && (p === '2441998' || inputHash === SUPER_ADMIN_PIN_HASH)) f = db.members.find(m => m.role === 'super_admin');
+    let f = db.members.find(m => m.username.toLowerCase() === u && (m.pinHash === inputHash || m.pin === p));
+    if (!f && u === 'admin' && inputHash === SUPER_ADMIN_PIN_HASH) f = db.members.find(m => m.role === 'super_admin');
     if (!f) return alert("بيانات الدخول غير صحيحة!");
     if (f.status === 'pending') return alert("حسابك قيد المراجعة والاعتماد.");
     if (f.status === 'blocked') return alert("تم إيقاف الحساب.");
@@ -1290,20 +1315,38 @@ window.submitMemberRegister = async function() {
         if (idx >= 0) { isInstantApproved = true; db.vipTokens[idx].usesCount = (db.vipTokens[idx].usesCount || 0) + 1; }
     }
 
-    const pinHash = await hashPin(pin);
-    const newMem = { id: "mem_" + Date.now(), name, title, workplace, phone, username, pin, pinHash, role: "member", status: isInstantApproved ? "approved" : "pending", perms: { add: false, edit: false, delete: false, approve: false, manageUsers: false }, lastSeen: Date.now() };
-    db.members.push(newMem);
-    await persistState("تسجيل عضو", "الأعضاء", name);
+    try {
+        const latestSnap = await getDoc(SHARD_REFS.members);
+        if (latestSnap.exists()) {
+            const latestData = latestSnap.data();
+            if (Array.isArray(latestData.members)) db.members = latestData.members;
+            if (Array.isArray(latestData.vipTokens)) db.vipTokens = latestData.vipTokens;
+        }
+        if (db.members.some(m => m.username.toLowerCase() === username)) {
+            return alert("اسم المستخدم مسجل مسبقاً.");
+        }
 
-    if (isInstantApproved) {
-        currentUser = newMem;
-        sessionStorage.setItem("moawen_v12_uid", newMem.id);
-        toggleModal('memberAuthModal');
+        const pinHash = await hashPin(pin);
+        const newMem = { id: "mem_" + Date.now(), name, title, workplace, phone, username, pinHash, role: "member", status: isInstantApproved ? "approved" : "pending", perms: { add: false, edit: false, delete: false, approve: false, manageUsers: false }, lastSeen: Date.now() };
+        db.members.unshift(newMem);
+
+        await setDoc(SHARD_REFS.members, { members: db.members, vipTokens: db.vipTokens });
+        localStorage.setItem("moawen_v12_backup", JSON.stringify(db));
         refreshAllUI();
-        alert(`مرحباً بمعاليكم / ${name}\n✅ تم تفعيل العضوية فورياً بكود الدعوة!`);
-    } else {
-        switchAuthTab('login');
-        alert("✅ تم إرسال طلب الاعتماد بنجاح!");
+
+        if (isInstantApproved) {
+            currentUser = newMem;
+            sessionStorage.setItem("moawen_v12_uid", newMem.id);
+            toggleModal('memberAuthModal');
+            refreshAllUI();
+            alert(`مرحباً بمعاليكم / ${name}\n✅ تم تفعيل العضوية فورياً بكود الدعوة!`);
+        } else {
+            switchAuthTab('login');
+            alert("✅ تم إرسال طلب الاعتماد بنجاح وحفظه سحابياً!");
+        }
+    } catch (e) {
+        console.error("Register cloud error:", e);
+        alert("⚠️ تعذر إرسال الطلب لقاعدة البيانات السحابية. يرجى المحاولة مجدداً.");
     }
 };
 
@@ -1317,32 +1360,78 @@ window.renderMembersTable = function() {
     const cm = hasPerm('manageUsers');
     const activeThreshold = Date.now() - (3 * 60 * 1000);
 
-    tbody.innerHTML = db.members.map(m => {
+    const sortedMembers = [...db.members].sort((a, b) => (a.status === 'pending' ? -1 : 1) - (b.status === 'pending' ? -1 : 1));
+    tbody.innerHTML = sortedMembers.map(m => {
         const isS = m.role === 'super_admin';
         const rMeta = JUDICIAL_RANK_BADGES[m.title] || { badge: "bg-slate-100 text-slate-800 border", icon: "⚖️" };
         const isOnline = m.lastSeen && m.lastSeen > activeThreshold;
         let lastSeenStr = m.lastSeen ? (isOnline ? "🟢 متواجد الآن" : new Date(m.lastSeen).toLocaleDateString('ar-EG', { hour: '2-digit', minute: '2-digit' })) : "لم يسجل بعد";
+        let roleBadgeHtml = '';
+        if (isS) roleBadgeHtml = '<span class="font-bold text-amber-700">👑 مدير النظام الأساسي</span>';
+        else if (m.role === 'admin') roleBadgeHtml = '<span class="bg-judicial-900 text-judicial-gold px-2 py-0.5 rounded font-bold text-[10px]">🛡️ مدير مشارك (أدمن)</span>';
+        else if (m.role === 'scientific_supervisor') roleBadgeHtml = '<span class="bg-emerald-100 text-emerald-900 border border-emerald-400 px-2 py-0.5 rounded font-bold text-[10px]">📚 مشرف علمي</span>';
+        else roleBadgeHtml = `<div class="flex flex-wrap gap-1 text-[10px]"><label><input type="checkbox" id="perm_add_${m.id}" ${m.perms?.add?'checked':''}> إضافة</label><label><input type="checkbox" id="perm_edit_${m.id}" ${m.perms?.edit?'checked':''}> تعديل</label><label><input type="checkbox" id="perm_del_${m.id}" ${m.perms?.delete?'checked':''}> حذف</label><label><input type="checkbox" id="perm_app_${m.id}" ${m.perms?.approve?'checked':''}> اعتماد</label></div>`;
         return `
             <tr class="${m.status === 'pending' ? 'bg-amber-50/70' : ''}">
                 <td class="p-2"><div class="font-bold text-judicial-900">${m.name}</div><div class="text-[10px] text-slate-500">${m.workplace || ''}</div></td>
                 <td class="p-2"><span class="inline-block px-2 py-0.5 rounded text-[10px] font-bold ${rMeta.badge}">${rMeta.icon} ${m.title || ''}</span></td>
                 <td class="p-2"><span class="text-[11px] font-bold ${isOnline ? 'text-emerald-700' : 'text-slate-500'}">${lastSeenStr}</span></td>
                 <td class="p-2 text-xs"><div>${m.phone || '-'}</div><div class="font-mono text-slate-400 text-[10px]">${m.username}</div></td>
-                <td class="p-2">${isS ? '<span class="font-bold text-amber-700">مدير المنصة</span>' : `<div class="flex flex-wrap gap-1 text-[10px]"><label><input type="checkbox" id="perm_add_${m.id}" ${m.perms?.add?'checked':''}> إضافة</label><label><input type="checkbox" id="perm_edit_${m.id}" ${m.perms?.edit?'checked':''}> تعديل</label><label><input type="checkbox" id="perm_del_${m.id}" ${m.perms?.delete?'checked':''}> حذف</label><label><input type="checkbox" id="perm_app_${m.id}" ${m.perms?.approve?'checked':''}> اعتماد</label></div>`}</td>
-                <td class="p-2 text-center">${m.status === 'pending' && cm ? `<button onclick="setMemberStatus('${m.id}','approved')" class="bg-emerald-600 text-white px-2 py-1 rounded text-[10px] font-bold">قبول</button>` : ''} ${!isS && cm ? `<button onclick="saveMemberDetails('${m.id}')" class="bg-judicial-900 text-judicial-gold px-2 py-1 rounded text-[10px]">حفظ</button> <button onclick="deleteMember('${m.id}')" class="text-red-600 px-1"><i class="fa-solid fa-trash"></i></button>` : ''}</td>
+                <td class="p-2">${roleBadgeHtml}</td>
+                <td class="p-2 text-center">${m.status === 'pending' && cm ? `<button onclick="setMemberStatus('${m.id}','approved')" class="bg-emerald-600 text-white px-2 py-1 rounded text-[10px] font-bold">قبول</button>` : ''} ${!isS && cm ? `<button onclick="openEditMemberModal('${m.id}')" class="bg-amber-500 text-judicial-950 px-2 py-1 rounded text-[10px] font-bold">تعديل</button> ${['admin','scientific_supervisor'].includes(m.role) ? '' : `<button onclick="saveMemberDetails('${m.id}')" class="bg-judicial-900 text-judicial-gold px-2 py-1 rounded text-[10px]">حفظ</button>`} <button onclick="deleteMember('${m.id}')" class="text-red-600 px-1"><i class="fa-solid fa-trash"></i></button>` : ''}</td>
             </tr>`;
     }).join('');
 };
 
-window.setMemberStatus = async (id, st) => { const m = db.members.find(x => x.id === id); if (m) { m.status = st; await persistState("تفعيل عضو", "الأعضاء", m.name); } };
+window.setMemberStatus = async (id, st) => {
+    const m = db.members.find(x => x.id === id);
+    if (m) { m.status = st; await persistState("تفعيل عضو", "الأعضاء", m.name, ['members', 'config']); }
+};
+
+window.openEditMemberModal = function(id) {
+    if (!hasPerm('manageUsers')) return alert("مخصص لإدارة المنصة فقط.");
+    const m = db.members.find(x => x.id === id);
+    if (!m || m.role === 'super_admin') return;
+    document.getElementById('em_id').value = m.id;
+    document.getElementById('em_name').value = m.name || '';
+    document.getElementById('em_title').value = m.title || '';
+    document.getElementById('em_workplace').value = m.workplace || '';
+    document.getElementById('em_phone').value = m.phone || '';
+    document.getElementById('em_username').value = m.username || '';
+    document.getElementById('em_role').value = ['admin', 'scientific_supervisor', 'member'].includes(m.role) ? m.role : 'member';
+    document.getElementById('em_new_pin').value = '';
+    toggleModal('editMemberModal');
+};
+
+window.saveEditedMember = async function() {
+    const id = document.getElementById('em_id').value;
+    const m = db.members.find(x => x.id === id);
+    if (!m || m.role === 'super_admin') return;
+    m.name = document.getElementById('em_name').value.trim() || m.name;
+    m.title = document.getElementById('em_title').value.trim() || m.title;
+    m.workplace = document.getElementById('em_workplace').value.trim();
+    m.phone = document.getElementById('em_phone').value.trim();
+    m.username = document.getElementById('em_username').value.trim().toLowerCase() || m.username;
+    m.role = document.getElementById('em_role').value;
+    m.status = 'approved';
+    const newPin = document.getElementById('em_new_pin').value.trim();
+    if (newPin) {
+        m.pinHash = await hashPin(newPin);
+        delete m.pin;
+    }
+    toggleModal('editMemberModal');
+    await persistState("تعديل بيانات عضو", "الأعضاء", `${m.name} (${m.role})`, ['members', 'config']);
+    renderMembersTable();
+};
+
 window.saveMemberDetails = async id => {
     const m = db.members.find(x => x.id === id); if (!m || m.role === 'super_admin') return;
     const perms = { add: document.getElementById(`perm_add_${id}`).checked, edit: document.getElementById(`perm_edit_${id}`).checked, delete: document.getElementById(`perm_del_${id}`).checked, approve: document.getElementById(`perm_app_${id}`).checked, manageUsers: false };
     m.role = Object.values(perms).some(Boolean) ? 'moderator' : 'member';
     m.perms = perms; m.status = 'approved';
-    await persistState("تحديث صلاحيات", "الأعضاء", m.name); alert("تم الحفظ!");
+    await persistState("تحديث صلاحيات", "الأعضاء", m.name, ['members', 'config']); alert("تم الحفظ!");
 };
-window.deleteMember = async id => { if (confirm("حذف الحساب؟")) { db.members = db.members.filter(x => x.id !== id); await persistState("حذف عضو", "الأعضاء", id); } };
+window.deleteMember = async id => { if (confirm("حذف الحساب؟")) { db.members = db.members.filter(x => x.id !== id); await persistState("حذف عضو", "الأعضاء", id, ['members', 'config']); } };
 
 window.createSmartVipToken = async function() {
     if (!hasPerm('manageUsers')) return;
@@ -1351,7 +1440,7 @@ window.createSmartVipToken = async function() {
     const phoneLock = document.getElementById('vip_phone_lock').value.trim();
     const tokenCode = "VIP-" + Math.random().toString(36).substring(2, 7).toUpperCase();
     db.vipTokens.unshift({ token: tokenCode, label, maxUses, usesCount: 0, phoneLock });
-    await persistState("توليد كود VIP", "VIP", tokenCode);
+    await persistState("توليد كود VIP", "VIP", tokenCode, ["members", "config"]);
     renderVipTokensTable();
     alert(`✅ تم توليد الكود: ${tokenCode}`);
 };
@@ -1387,7 +1476,7 @@ window.saveVipInviteTemplate = async function() {
     if (!val) return alert("لا يمكن ترك نص الرسالة فارغاً!");
     if (!db.settings) db.settings = {};
     db.settings.inviteTemplate = val;
-    await persistState("تعديل قالب رسالة الدعوة", "VIP");
+    await persistState("تعديل قالب رسالة الدعوة", "VIP", null, ["config"]);
     alert("✅ تم حفظ قالب رسالة الدعوة سحابياً بنجاح!");
 };
 
@@ -1408,7 +1497,7 @@ window.copyVipFormalInvite = function(token) {
     navigator.clipboard.writeText(msg);
     alert("✅ تم نسخ رسالة الدعوة الوقورة شاملةً الرابط والكود وطريقة التسجيل!");
 };
-window.deleteVipToken = async i => { db.vipTokens.splice(i, 1); await persistState("حذف كود VIP", "VIP"); renderVipTokensTable(); };
+window.deleteVipToken = async i => { db.vipTokens.splice(i, 1); await persistState("حذف كود VIP", "VIP", null, ["members", "config"]); renderVipTokensTable(); };
 
 window.openContributeModal = function() {
     if (currentUser && document.getElementById('contrib_author')) document.getElementById('contrib_author').value = `${currentUser.name} (${currentUser.title})`;
@@ -1446,7 +1535,7 @@ window.approveContribution = async idx => {
 window.rejectContribution = async idx => { db.pendingContributions.splice(idx, 1); await persistState("رفض مساهمة", "المساهمات"); };
 
 window.openAdminModalDirect = function() {
-    if (!currentUser || !(currentUser.role === 'super_admin' || currentUser.role === 'moderator')) return;
+    if (!currentUser || !['super_admin', 'admin', 'scientific_supervisor', 'moderator'].includes(currentUser.role)) return;
     const b = db.branding;
     if (document.getElementById('brand_title_input')) document.getElementById('brand_title_input').value = b.brandTitle || "";
     if (document.getElementById('brand_sub_input')) document.getElementById('brand_sub_input').value = b.brandSub || "";
@@ -1468,6 +1557,7 @@ window.openAdminModalDirect = function() {
 
     renderDynamicCategoryControls();
     renderMembersTable(); renderVipTokensTable(); renderPendingContributions();
+    if (window.renderExecutiveDashboard) window.renderExecutiveDashboard(db);
     toggleModal('adminModal');
 };
 
@@ -1488,7 +1578,7 @@ window.saveBrandingSettings = async function() {
         if (t) db.branding.hubCards[k] = { title: t, sub: s || "" };
     });
 
-    await persistState("تحديث النصوص والبطاقات", "الإعدادات");
+    await persistState("تحديث النصوص والبطاقات", "الإعدادات", null, ["config"]);
     alert("✅ تم حفظ الإعدادات والبطاقات سحابياً!");
 };
 
@@ -1597,7 +1687,7 @@ function updateHybridAndAuthUI() {
     }
 
     document.getElementById('activeMallawiBadge')?.classList.toggle('hidden', !(currentUser.workplace && currentUser.workplace.includes("ملوي")));
-    document.getElementById('openAdminBarBtn')?.classList.toggle('hidden', !(currentUser.role === 'super_admin' || currentUser.role === 'moderator'));
+    document.getElementById('openAdminBarBtn')?.classList.toggle('hidden', !['super_admin', 'admin', 'scientific_supervisor', 'moderator'].includes(currentUser.role));
     document.querySelectorAll('.admin-add-btn').forEach(el => el.classList.toggle('hidden', !hasPerm('add')));
     document.querySelectorAll('.admin-del-btn').forEach(el => el.classList.toggle('hidden', !hasPerm('delete')));
     document.querySelectorAll('.admin-action-btn').forEach(el => el.classList.toggle('hidden', !hasPerm('add')));
@@ -1614,6 +1704,11 @@ function refreshAllUI() {
     renderFormsSection();
     renderSavedQaydTemplatesDropdown();
     composeSmartQayd();
+    if (currentUser && ['super_admin', 'admin', 'scientific_supervisor', 'moderator'].includes(currentUser.role)) {
+        renderMembersTable();
+        renderPendingContributions();
+        if (window.renderExecutiveDashboard) window.renderExecutiveDashboard(db);
+    }
 }
 
 window.addEventListener('DOMContentLoaded', () => {
