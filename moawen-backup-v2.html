@@ -1,0 +1,74 @@
+<!DOCTYPE html>
+<html lang="ar" dir="rtl">
+<head>
+<meta charset="UTF-8">
+<title>نسخة احتياطية — منصة المُعَاوِن</title>
+<style>
+body{font-family:sans-serif;background:#0f2040;color:#fff;display:flex;justify-content:center;padding:40px}
+.box{background:#fff;color:#111;border-radius:12px;padding:24px;width:360px}
+input{width:100%;padding:10px;margin:6px 0;border:1px solid #ccc;border-radius:8px;box-sizing:border-box}
+button{width:100%;padding:12px;background:#0f2040;color:#f5c542;border:0;border-radius:8px;font-weight:bold;cursor:pointer}
+#msg{margin-top:12px;font-size:14px;white-space:pre-wrap}
+</style>
+</head>
+<body>
+<div class="box">
+<h3>نسخة احتياطية كاملة — المُعَاوِن</h3>
+<input id="email" type="email" placeholder="إيميل المدير">
+<input id="pass" type="password" placeholder="كلمة السر">
+<button id="go">دخول وتنزيل النسخة</button>
+<div id="msg"></div>
+</div>
+<script type="module">
+import { initializeApp } from "https://www.gstatic.com/firebasejs/10.13.1/firebase-app.js";
+import { getAuth, signInWithEmailAndPassword } from "https://www.gstatic.com/firebasejs/10.13.1/firebase-auth.js";
+import { getFirestore, collection, getDocs } from "https://www.gstatic.com/firebasejs/10.13.1/firebase-firestore.js";
+const firebaseConfig = {
+    apiKey: "AIzaSyAhw6TdEvfcLLIlkk5_6H52jotZTJAHTSg",
+    authDomain: "m3awen-gemini-test.firebaseapp.com",
+    projectId: "m3awen-gemini-test",
+    storageBucket: "m3awen-gemini-test.firebasestorage.app",
+    messagingSenderId: "778904506431",
+    appId: "1:778904506431:web:8b30044afab818f430a88a"
+};
+const app = initializeApp(firebaseConfig);
+const auth = getAuth(app);
+const db = getFirestore(app);
+const msg = document.getElementById('msg');
+document.getElementById('go').onclick = async () => {
+  msg.textContent = 'جاري الدخول...';
+  try {
+    await signInWithEmailAndPassword(auth, document.getElementById('email').value.trim(), document.getElementById('pass').value);
+    msg.textContent = 'تم الدخول، جاري جلب البيانات...';
+    const backup = { exportedAt: new Date().toISOString(), project: firebaseConfig.projectId, collections: {} };
+    const requiredDocs = ['sec_config','sec_members','sec_library','sec_jurisdictions','sec_defenses','sec_checklists','sec_forms','sec_qayds'];
+    const platformSnap = await getDocs(collection(db, 'platform_data'));
+    backup.collections.platform_data = {};
+    platformSnap.forEach(d => backup.collections.platform_data[d.id] = d.data());
+    const missing = requiredDocs.filter(id => !(id in backup.collections.platform_data));
+    if (missing.length) {
+      msg.textContent = '⚠️ النسخة ناقصة، لم يتم التنزيل.\nالوثائق غير الموجودة: ' + missing.join('، ');
+      return;
+    }
+    try {
+      const snap = await getDocs(collection(db, 'registration_requests'));
+      backup.collections.registration_requests = {};
+      snap.forEach(d => backup.collections.registration_requests[d.id] = d.data());
+    } catch(e) {
+      backup.collections.registration_requests = {};
+      backup.registrationRequestsError = String(e);
+    }
+    const blob = new Blob([JSON.stringify(backup, null, 2)], {type:'application/json'});
+    const a = document.createElement('a');
+    a.href = URL.createObjectURL(blob);
+    a.download = 'moawen_cloud_backup_' + new Date().toISOString().slice(0,10) + '.json';
+    a.click();
+    const counts = Object.entries(backup.collections).map(([k,v]) => k + ': ' + Object.keys(v).length + ' وثيقة').join('\n');
+    msg.textContent = '✅ تم تنزيل النسخة الاحتياطية\n' + counts;
+  } catch(e) {
+    msg.textContent = '❌ حصل خطأ: ' + e.message;
+  }
+};
+</script>
+</body>
+</html>
